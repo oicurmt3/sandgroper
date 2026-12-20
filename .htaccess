@@ -1,0 +1,32 @@
+<IfModule security2_module>
+    <IF "%{REMOTE_ADDR} == '144.138.41.156'">
+      SecRuleRemoveById 210730
+    </IF>
+</IfModule>
+
+# Dotfile deny (all apps): block hidden paths except ACME.
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+    RewriteRule "(^|/)\.(?!well-known(?:/|$))" - [F,L]
+</IfModule>
+
+<FilesMatch "^(hidden_folders|apps_cache)\.json$">
+    Require all denied
+</FilesMatch>
+
+# Global security headers
+<IfModule mod_headers.c>
+    Header always set X-Content-Type-Options "nosniff"
+    Header always set X-Frame-Options "SAMEORIGIN"
+    Header always set Referrer-Policy "strict-origin-when-cross-origin"
+</IfModule>
+
+# Deny common source/backup artifacts
+<FilesMatch "\.(zip|sql|bak|old|orig|save|swp|log|tar|gz)$">
+    Require all denied
+</FilesMatch>
+<FilesMatch "^(error_log|\.env|\.git.*)$">
+    Require all denied
+</FilesMatch>
+
+AddType application/manifest+json .webmanifest

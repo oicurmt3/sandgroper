@@ -1,0 +1,13 @@
+config.php
+config*.php
+!config.example.php
+error_log
+*.log
+*.zip
+*.bk
+.ftpquota
+login_attempts.json
+apps_cache.json
+hidden_folders.json
+.DS_Store
+Thumbs.db
