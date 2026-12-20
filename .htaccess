@@ -10,7 +10,7 @@
     RewriteRule "(^|/)\.(?!well-known(?:/|$))" - [F,L]
 </IfModule>
 
-<FilesMatch "^(hidden_folders|apps_cache|external_apps)\.json$">
+<FilesMatch "^(hidden_folders|apps_cache|external_apps|ai_rate|folder_overrides)\.json$">
     Require all denied
 </FilesMatch>
 

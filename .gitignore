@@ -10,5 +10,7 @@ login_attempts.json
 apps_cache.json
 hidden_folders.json
 external_apps.json
+ai_rate.json
+folder_overrides.json
 .DS_Store
 Thumbs.db

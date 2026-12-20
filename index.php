@@ -15,8 +15,12 @@ define('ADMIN_PASSWORD_HASH', (string) ($portalConfig['admin_password_hash'] ?? 
 define('CACHE_FILE', __DIR__ . '/apps_cache.json');
 define('HIDDEN_FILE', __DIR__ . '/hidden_folders.json');
 define('EXTERNAL_FILE', __DIR__ . '/external_apps.json');
+define('OVERRIDE_FILE', __DIR__ . '/folder_overrides.json');
+define('AI_RATE_FILE', __DIR__ . '/ai_rate.json');
 define('ROOT_PATH', __DIR__);
 define('CACHE_TTL', 86400); // 24 hours
+define('AI_RATE_MAX', 12);
+define('AI_RATE_WINDOW', 600);
 // ==============================================================
 
 // --- Bootstrap ---
@@ -173,7 +177,29 @@ if ($admin || $action === 'login') {
                 echo json_encode(['success' => false, 'message' => 'Invalid session. Refresh and try again.']);
                 exit;
             }
+            if (ai_rate_limited()) {
+                echo json_encode(['success' => false, 'message' => 'Too many AI lookups. Try again later.']);
+                exit;
+            }
+            ai_rate_hit();
+            set_time_limit(45);
             $result = add_external_app($_POST);
+            echo json_encode($result);
+            exit;
+        }
+
+        if ($action === 'refresh_external' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+            if (!csrf_ok()) {
+                echo json_encode(['success' => false, 'message' => 'Invalid session. Refresh and try again.']);
+                exit;
+            }
+            if (ai_rate_limited()) {
+                echo json_encode(['success' => false, 'message' => 'Too many AI lookups. Try again later.']);
+                exit;
+            }
+            ai_rate_hit();
+            set_time_limit(45);
+            $result = refresh_external_app((string) ($_POST['id'] ?? ''));
             echo json_encode($result);
             exit;
         }
@@ -185,6 +211,24 @@ if ($admin || $action === 'login') {
             }
             $id = (string) ($_POST['id'] ?? '');
             echo json_encode(delete_external_app($id));
+            exit;
+        }
+
+        if ($action === 'save_folder' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+            if (!csrf_ok()) {
+                echo json_encode(['success' => false, 'message' => 'Invalid session. Refresh and try again.']);
+                exit;
+            }
+            echo json_encode(save_folder_override($_POST));
+            exit;
+        }
+
+        if ($action === 'reset_folder' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+            if (!csrf_ok()) {
+                echo json_encode(['success' => false, 'message' => 'Invalid session. Refresh and try again.']);
+                exit;
+            }
+            echo json_encode(reset_folder_override((string) ($_POST['folder'] ?? '')));
             exit;
         }
 
@@ -226,7 +270,27 @@ if ($admin || $action === 'login') {
             header('Location: ?admin=1&msg=' . urlencode('Invalid session. Refresh and try again.'));
             exit;
         }
+        if (ai_rate_limited()) {
+            header('Location: ?admin=1&msg=' . urlencode('Too many AI lookups. Try again later.'));
+            exit;
+        }
+        ai_rate_hit();
         $result = add_external_app($_POST);
+        header('Location: ?admin=1&msg=' . urlencode($result['message']));
+        exit;
+    }
+
+    if ($action === 'refresh_external' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+        if (!csrf_ok()) {
+            header('Location: ?admin=1&msg=' . urlencode('Invalid session. Refresh and try again.'));
+            exit;
+        }
+        if (ai_rate_limited()) {
+            header('Location: ?admin=1&msg=' . urlencode('Too many AI lookups. Try again later.'));
+            exit;
+        }
+        ai_rate_hit();
+        $result = refresh_external_app((string) ($_POST['id'] ?? ''));
         header('Location: ?admin=1&msg=' . urlencode($result['message']));
         exit;
     }
@@ -237,6 +301,26 @@ if ($admin || $action === 'login') {
             exit;
         }
         $result = delete_external_app((string) ($_POST['id'] ?? ''));
+        header('Location: ?admin=1&msg=' . urlencode($result['message']));
+        exit;
+    }
+
+    if ($action === 'save_folder' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+        if (!csrf_ok()) {
+            header('Location: ?admin=1&msg=' . urlencode('Invalid session. Refresh and try again.'));
+            exit;
+        }
+        $result = save_folder_override($_POST);
+        header('Location: ?admin=1&msg=' . urlencode($result['message']));
+        exit;
+    }
+
+    if ($action === 'reset_folder' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+        if (!csrf_ok()) {
+            header('Location: ?admin=1&msg=' . urlencode('Invalid session. Refresh and try again.'));
+            exit;
+        }
+        $result = reset_folder_override((string) ($_POST['folder'] ?? ''));
         header('Location: ?admin=1&msg=' . urlencode($result['message']));
         exit;
     }
@@ -276,8 +360,21 @@ if ($admin || $action === 'login') {
     // --- Admin dashboard (HTML) ---
     $msg = $_GET['msg'] ?? '';
     $cache = load_cache();
+    if (!is_array($cache)) {
+        $cache = [];
+    }
     $all_folders = get_all_folders();
     $external_apps = load_external_apps();
+    $overrides = load_folder_overrides();
+    $admin_categories = [];
+    foreach ($all_folders as $folder) {
+        $admin_categories[] = folder_app_fields($folder, is_array($cache) ? $cache : [], $overrides)['category'];
+    }
+    foreach ($external_apps as $ext) {
+        $admin_categories[] = (string) (($ext['category'] ?? '') !== '' ? $ext['category'] : 'other');
+    }
+    $admin_categories = array_values(array_unique($admin_categories));
+    sort($admin_categories);
     ?>
     <!DOCTYPE html>
     <html>
@@ -322,7 +419,14 @@ if ($admin || $action === 'login') {
         .ext-form textarea{min-height:72px;resize:vertical}
         .ext-form .full{grid-column:1/-1}
         .ext-url{font-size:12px;color:#94a3b8;word-break:break-all}
-        @media (max-width:700px) { .ext-form{grid-template-columns:1fr} }
+        .folder-edit{display:none;width:100%;margin-top:8px}
+        .folder-item.editing .folder-edit{display:grid}
+        .folder-item.editing{align-items:stretch}
+        .admin-toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:0 0 14px}
+        .admin-toolbar input,.admin-toolbar select{padding:10px 12px;border:1px solid #4a5568;border-radius:6px;background:#1e293b;color:#e2e8f0;font-size:16px;min-height:44px}
+        .admin-toolbar input{flex:1;min-width:180px}
+        .admin-count{font-size:13px;color:#94a3b8}
+        @media (max-width:700px) { .ext-form{grid-template-columns:1fr} .admin-toolbar input,.admin-toolbar select{width:100%} }
         #toast-container { position:fixed; bottom:20px; left:50%; transform:translateX(-50%); z-index:999; display:flex; flex-direction:column; align-items:center; gap:8px; width:90%; max-width:400px; pointer-events:none; }
         .toast { background:#2d3748; color:#e2e8f0; padding:12px 20px; border-radius:8px; font-size:14px; box-shadow:0 4px 12px rgba(0,0,0,0.2); opacity:0; transform:translateY(20px); animation: slideUp 0.3s forwards; pointer-events:auto; width:100%; text-align:center; }
         @keyframes slideUp { to { opacity:1; transform:translateY(0); } }
@@ -353,28 +457,54 @@ if ($admin || $action === 'login') {
                 <a href="?" class="btn btn-outline">← View Site</a>
             </div>
             <p class="toolbar-hint">Flip the amber <strong>Rebuild</strong> toggle on apps to refresh, or use Rebuild all.</p>
+            <div class="admin-toolbar">
+                <input type="search" id="adminSearch" placeholder="Search name, folder, URL, category" autocomplete="off">
+                <select id="adminStatus">
+                    <option value="all">All statuses</option>
+                    <option value="visible">Visible</option>
+                    <option value="hidden">Hidden</option>
+                    <option value="edited">Edited</option>
+                    <option value="uncached">No AI cache</option>
+                    <option value="external">External only</option>
+                    <option value="folder">Folders only</option>
+                </select>
+                <select id="adminCategory">
+                    <option value="all">All categories</option>
+                    <?php foreach ($admin_categories as $cat): ?>
+                        <option value="<?= htmlspecialchars($cat) ?>"><?= htmlspecialchars($cat) ?></option>
+                    <?php endforeach; ?>
+                </select>
+                <select id="adminSort">
+                    <option value="name-asc">Name A–Z</option>
+                    <option value="name-desc">Name Z–A</option>
+                    <option value="category">Category</option>
+                    <option value="hidden">Hidden first</option>
+                    <option value="visible">Visible first</option>
+                </select>
+                <span class="admin-count" id="adminFilterCount"></span>
+            </div>
             <?php if ($msg) echo '<div class="msg">'.htmlspecialchars($msg).'</div>'; ?>
         </div>
 
         <div class="card">
             <h2><span class="material-icons">link</span> External URLs</h2>
-            <p class="toolbar-hint" style="margin-bottom:12px">Add a site that is not a folder on sandgroper.net. http and https URLs only.</p>
+            <p class="toolbar-hint" style="margin-bottom:12px">Enter a URL. AI reads the site and fills in the title, description, icon, and category. Optional fields override the AI result.</p>
             <form id="externalForm" class="ext-form" method="POST" action="?admin=1&action=add_external">
                 <input type="hidden" name="csrf" value="<?= htmlspecialchars($_SESSION['csrf']) ?>">
-                <label>Title
-                    <input type="text" name="title" maxlength="80" required placeholder="WhenRUFree">
-                </label>
-                <label>URL
+                <label class="full">URL
                     <input type="text" name="url" inputmode="url" required placeholder="https://example.com">
                 </label>
-                <label class="full">Description
-                    <textarea name="description" maxlength="200" placeholder="Short description shown on the card"></textarea>
+                <label>Title (optional)
+                    <input type="text" name="title" maxlength="80" placeholder="Leave blank for AI">
                 </label>
-                <label>Category
-                    <input type="text" name="category" maxlength="32" placeholder="utility">
+                <label>Category (optional)
+                    <input type="text" name="category" maxlength="32" placeholder="Leave blank for AI">
                 </label>
-                <label>Material icon
-                    <input type="text" name="icon" maxlength="40" placeholder="link">
+                <label class="full">Description (optional)
+                    <textarea name="description" maxlength="200" placeholder="Leave blank for AI"></textarea>
+                </label>
+                <label>Material icon (optional)
+                    <input type="text" name="icon" maxlength="40" placeholder="Leave blank for AI">
                 </label>
                 <div class="full">
                     <button type="submit" class="btn">Add external URL</button>
@@ -385,12 +515,17 @@ if ($admin || $action === 'login') {
                     <p class="toolbar-hint">No external URLs yet.</p>
                 <?php else: ?>
                     <?php foreach ($external_apps as $ext): ?>
-                    <div class="folder-item" data-id="<?= htmlspecialchars($ext['id']) ?>">
+                    <div class="folder-item admin-app" data-id="<?= htmlspecialchars($ext['id']) ?>" data-kind="external" data-title="<?= htmlspecialchars($ext['title']) ?>" data-folder="<?= htmlspecialchars($ext['url']) ?>" data-category="<?= htmlspecialchars($ext['category'] ?? 'other') ?>" data-hidden="0" data-edited="0" data-cached="1" data-search="<?= htmlspecialchars(strtolower($ext['title'] . ' ' . $ext['url'] . ' ' . ($ext['description'] ?? '') . ' ' . ($ext['category'] ?? ''))) ?>">
                         <span class="folder-name">
                             <?= htmlspecialchars($ext['title']) ?>
+                            <span class="badge badge-gray" style="font-size:11px;padding:2px 8px"><?= htmlspecialchars($ext['category'] ?? 'other') ?></span>
                             <div class="ext-url"><?= htmlspecialchars($ext['url']) ?></div>
+                            <?php if (!empty($ext['description'])): ?>
+                                <div class="ext-url"><?= htmlspecialchars($ext['description']) ?></div>
+                            <?php endif; ?>
                         </span>
                         <div class="actions">
+                            <button type="button" class="btn refresh-external" data-id="<?= htmlspecialchars($ext['id']) ?>">Refresh AI</button>
                             <button type="button" class="btn btn-danger delete-external" data-id="<?= htmlspecialchars($ext['id']) ?>">Delete</button>
                         </div>
                     </div>
@@ -405,14 +540,20 @@ if ($admin || $action === 'login') {
                 <?php foreach ($all_folders as $folder): 
                     $is_hidden = in_array($folder, $hidden);
                     $cached = isset($cache[$folder]);
+                    $fields = folder_app_fields($folder, $cache, $overrides);
+                    $edited = isset($overrides[$folder]);
                 ?>
-                <div class="folder-item" data-folder="<?= htmlspecialchars($folder) ?>">
+                <div class="folder-item admin-app" data-folder="<?= htmlspecialchars($folder) ?>" data-kind="folder" data-title="<?= htmlspecialchars($fields['title']) ?>" data-category="<?= htmlspecialchars($fields['category']) ?>" data-hidden="<?= $is_hidden ? '1' : '0' ?>" data-edited="<?= $edited ? '1' : '0' ?>" data-cached="<?= $cached ? '1' : '0' ?>" data-search="<?= htmlspecialchars(strtolower($fields['title'] . ' ' . $folder . ' ' . $fields['description'] . ' ' . $fields['category'] . ' ' . $fields['url'])) ?>">
                     <span class="folder-name">
-                        <?= htmlspecialchars($folder) ?>
-                        <?php if ($is_hidden): ?><span class="badge badge-gray" style="font-size:11px;padding:2px 8px">hidden</span><?php endif; ?>
+                        <?= htmlspecialchars($fields['title']) ?>
+                        <span class="ext-url"><?= htmlspecialchars($folder) ?></span>
+                        <span class="badge badge-gray" style="font-size:11px;padding:2px 8px"><?= htmlspecialchars($fields['category']) ?></span>
+                        <?php if ($is_hidden): ?><span class="badge badge-gray hide-badge" style="font-size:11px;padding:2px 8px">hidden</span><?php endif; ?>
+                        <?php if ($edited): ?><span class="badge" style="font-size:11px;padding:2px 8px">edited</span><?php endif; ?>
                         <?php if ($cached): ?><span class="material-icons" style="font-size:16px;color:#34d399;vertical-align:middle">check_circle</span><?php endif; ?>
                     </span>
                     <div class="actions">
+                        <button type="button" class="btn btn-outline edit-folder">Edit</button>
                         <div class="toggle-group">
                             <label class="switch switch-rebuild" title="Mark for rebuild">
                                 <input type="checkbox" class="rebuild-toggle" data-folder="<?= htmlspecialchars($folder) ?>">
@@ -428,6 +569,29 @@ if ($admin || $action === 'login') {
                             <span class="status-label hide-label"><?= $is_hidden ? 'Hidden' : 'Visible' ?></span>
                         </div>
                     </div>
+                    <form class="folder-edit ext-form" method="POST" action="?admin=1&action=save_folder">
+                        <input type="hidden" name="csrf" value="<?= htmlspecialchars($_SESSION['csrf']) ?>">
+                        <input type="hidden" name="folder" value="<?= htmlspecialchars($folder) ?>">
+                        <label>Title
+                            <input type="text" name="title" maxlength="80" value="<?= htmlspecialchars($fields['title']) ?>" required>
+                        </label>
+                        <label>Category
+                            <input type="text" name="category" maxlength="32" value="<?= htmlspecialchars($fields['category']) ?>">
+                        </label>
+                        <label class="full">Description
+                            <textarea name="description" maxlength="200"><?= htmlspecialchars($fields['description']) ?></textarea>
+                        </label>
+                        <label>Material icon
+                            <input type="text" name="icon" maxlength="40" value="<?= htmlspecialchars($fields['icon']) ?>">
+                        </label>
+                        <label>URL
+                            <input type="text" name="url" value="<?= htmlspecialchars($fields['url']) ?>">
+                        </label>
+                        <div class="full">
+                            <button type="submit" class="btn">Save fields</button>
+                            <button type="button" class="btn btn-outline reset-folder">Use AI values</button>
+                        </div>
+                    </form>
                 </div>
                 <?php endforeach; ?>
             </div>
@@ -461,9 +625,78 @@ if ($admin || $action === 'login') {
     }
 
     function setAllRebuild(on) {
-        document.querySelectorAll('.rebuild-toggle').forEach(t => { t.checked = on; });
+        document.querySelectorAll('#folderGrid .admin-app').forEach(item => {
+            if (item.style.display === 'none') return;
+            const toggle = item.querySelector('.rebuild-toggle');
+            if (toggle) toggle.checked = on;
+        });
         updateRebuildSelectionUI();
     }
+
+    function adminSortValue(item, sort) {
+        const title = (item.dataset.title || item.dataset.folder || '').toLowerCase();
+        const category = (item.dataset.category || '').toLowerCase();
+        const hidden = item.dataset.hidden === '1' ? '0' : '1';
+        if (sort === 'category') return category + ' ' + title;
+        if (sort === 'hidden') return hidden + ' ' + title;
+        if (sort === 'visible') return (item.dataset.hidden === '1' ? '1' : '0') + ' ' + title;
+        return title;
+    }
+
+    function applyAdminFilters() {
+        const query = (document.getElementById('adminSearch').value || '').trim().toLowerCase();
+        const status = document.getElementById('adminStatus').value;
+        const category = document.getElementById('adminCategory').value;
+        const sort = document.getElementById('adminSort').value;
+        const items = Array.from(document.querySelectorAll('.admin-app'));
+        let shown = 0;
+
+        items.forEach(item => {
+            const hay = item.dataset.search || '';
+            const kind = item.dataset.kind;
+            let ok = query === '' || hay.indexOf(query) !== -1;
+            if (ok && category !== 'all' && item.dataset.category !== category) ok = false;
+            if (ok && status === 'visible' && item.dataset.hidden === '1') ok = false;
+            if (ok && status === 'hidden' && item.dataset.hidden !== '1') ok = false;
+            if (ok && status === 'edited' && item.dataset.edited !== '1') ok = false;
+            if (ok && status === 'uncached' && item.dataset.cached === '1') ok = false;
+            if (ok && status === 'external' && kind !== 'external') ok = false;
+            if (ok && status === 'folder' && kind !== 'folder') ok = false;
+            item.style.display = ok ? '' : 'none';
+            if (ok) shown++;
+        });
+
+        const folderGrid = document.getElementById('folderGrid');
+        const folderItems = Array.from(folderGrid.querySelectorAll('.admin-app'));
+        folderItems.sort((a, b) => {
+            const av = adminSortValue(a, sort);
+            const bv = adminSortValue(b, sort);
+            const cmp = av.localeCompare(bv);
+            return sort === 'name-desc' ? -cmp : cmp;
+        });
+        folderItems.forEach(item => folderGrid.appendChild(item));
+
+        const externalGrid = document.getElementById('externalGrid');
+        if (externalGrid) {
+            const externalItems = Array.from(externalGrid.querySelectorAll('.admin-app'));
+            externalItems.sort((a, b) => {
+                const av = adminSortValue(a, sort);
+                const bv = adminSortValue(b, sort);
+                const cmp = av.localeCompare(bv);
+                return sort === 'name-desc' ? -cmp : cmp;
+            });
+            externalItems.forEach(item => externalGrid.appendChild(item));
+        }
+
+        document.getElementById('adminFilterCount').textContent = shown + ' shown';
+    }
+
+    ['adminSearch', 'adminStatus', 'adminCategory', 'adminSort'].forEach(id => {
+        const el = document.getElementById(id);
+        el.addEventListener('input', applyAdminFilters);
+        el.addEventListener('change', applyAdminFilters);
+    });
+    applyAdminFilters();
 
     document.querySelectorAll('.rebuild-toggle').forEach(toggle => {
         toggle.addEventListener('change', updateRebuildSelectionUI);
@@ -485,21 +718,23 @@ if ($admin || $action === 'login') {
                     const label = item.querySelector('.hide-label');
                     label.textContent = isHidden ? 'Hidden' : 'Visible';
                     const nameSpan = item.querySelector('.folder-name');
-                    let badge = nameSpan.querySelector('.badge');
+                    let badge = nameSpan.querySelector('.hide-badge');
                     if (isHidden) {
                         if (!badge) {
                             badge = document.createElement('span');
-                            badge.className = 'badge badge-gray';
+                            badge.className = 'badge badge-gray hide-badge';
                             badge.style.cssText = 'font-size:11px;padding:2px 8px';
                             nameSpan.appendChild(badge);
                         }
                         badge.textContent = 'hidden';
-                    } else {
-                        if (badge) badge.remove();
+                    } else if (badge) {
+                        badge.remove();
                     }
                     const hiddenBadge = document.querySelector('h1 .badge-gray');
                     const hiddenCount = document.querySelectorAll('.hide-toggle:checked').length;
                     if (hiddenBadge) hiddenBadge.textContent = hiddenCount + ' hidden';
+                    item.dataset.hidden = isHidden ? '1' : '0';
+                    applyAdminFilters();
                     showToast(data.message || (isHidden ? 'Hidden' : 'Shown') + ' ' + folder);
                 } else {
                     showToast(data.message || 'Error', 'error');
@@ -575,7 +810,9 @@ if ($admin || $action === 'login') {
         e.preventDefault();
         const form = this;
         const btn = form.querySelector('button[type="submit"]');
+        const original = btn.textContent;
         btn.disabled = true;
+        btn.textContent = 'Reading site…';
         try {
             const body = new URLSearchParams(new FormData(form));
             const res = await fetch('?admin=1&action=add_external', {
@@ -597,7 +834,130 @@ if ($admin || $action === 'login') {
             showToast('Network error', 'error');
         } finally {
             btn.disabled = false;
+            btn.textContent = original;
         }
+    });
+
+    document.querySelectorAll('.refresh-external').forEach(btn => {
+        btn.addEventListener('click', async function() {
+            const id = this.dataset.id;
+            this.disabled = true;
+            const original = this.textContent;
+            this.textContent = 'Reading…';
+            try {
+                const body = new URLSearchParams({ csrf: CSRF, id: id });
+                const res = await fetch('?admin=1&action=refresh_external', {
+                    method: 'POST',
+                    headers: {
+                        'X-Requested-With': 'XMLHttpRequest',
+                        'Content-Type': 'application/x-www-form-urlencoded'
+                    },
+                    body: body.toString()
+                });
+                const data = await res.json();
+                if (data.success) {
+                    showToast(data.message || 'External URL refreshed');
+                    setTimeout(() => window.location.reload(), 700);
+                } else {
+                    showToast(data.message || 'Refresh failed', 'error');
+                    this.disabled = false;
+                    this.textContent = original;
+                }
+            } catch (err) {
+                showToast('Network error', 'error');
+                this.disabled = false;
+                this.textContent = original;
+            }
+        });
+    });
+
+    document.querySelectorAll('.edit-folder').forEach(btn => {
+        btn.addEventListener('click', function() {
+            const item = this.closest('.folder-item');
+            const open = item.classList.contains('editing');
+            document.querySelectorAll('.folder-item.editing').forEach(el => el.classList.remove('editing'));
+            if (!open) item.classList.add('editing');
+            this.textContent = item.classList.contains('editing') ? 'Close' : 'Edit';
+            document.querySelectorAll('.edit-folder').forEach(other => {
+                if (other !== this) other.textContent = 'Edit';
+            });
+        });
+    });
+
+    document.querySelectorAll('.folder-edit').forEach(form => {
+        form.addEventListener('submit', async function(e) {
+            e.preventDefault();
+            const btn = this.querySelector('button[type="submit"]');
+            btn.disabled = true;
+            try {
+                const res = await fetch('?admin=1&action=save_folder', {
+                    method: 'POST',
+                    headers: {
+                        'X-Requested-With': 'XMLHttpRequest',
+                        'Content-Type': 'application/x-www-form-urlencoded'
+                    },
+                    body: new URLSearchParams(new FormData(this)).toString()
+                });
+                const data = await res.json();
+                if (data.success) {
+                    showToast(data.message || 'Folder fields saved');
+                    const item = this.closest('.folder-item');
+                    const name = item.querySelector('.folder-name');
+                    if (data.fields) {
+                        item.dataset.title = data.fields.title;
+                        item.dataset.category = data.fields.category;
+                        item.dataset.edited = '1';
+                        item.dataset.search = [data.fields.title, item.dataset.folder, data.fields.description, data.fields.category, data.fields.url].join(' ').toLowerCase();
+                        applyAdminFilters();
+                    }
+                    if (name && data.fields) {
+                        name.childNodes[0].textContent = data.fields.title + ' ';
+                        if (!name.querySelector('.badge:not(.badge-gray)')) {
+                            const badge = document.createElement('span');
+                            badge.className = 'badge';
+                            badge.style.cssText = 'font-size:11px;padding:2px 8px';
+                            badge.textContent = 'edited';
+                            name.appendChild(badge);
+                        }
+                    }
+                } else {
+                    showToast(data.message || 'Could not save fields', 'error');
+                }
+            } catch (err) {
+                showToast('Network error', 'error');
+            } finally {
+                btn.disabled = false;
+            }
+        });
+    });
+
+    document.querySelectorAll('.reset-folder').forEach(btn => {
+        btn.addEventListener('click', async function() {
+            const form = this.closest('.folder-edit');
+            const folder = form.querySelector('input[name="folder"]').value;
+            this.disabled = true;
+            try {
+                const res = await fetch('?admin=1&action=reset_folder', {
+                    method: 'POST',
+                    headers: {
+                        'X-Requested-With': 'XMLHttpRequest',
+                        'Content-Type': 'application/x-www-form-urlencoded'
+                    },
+                    body: new URLSearchParams({ csrf: CSRF, folder: folder }).toString()
+                });
+                const data = await res.json();
+                if (data.success) {
+                    showToast(data.message || 'Restored AI values');
+                    setTimeout(() => window.location.reload(), 600);
+                } else {
+                    showToast(data.message || 'Could not reset fields', 'error');
+                    this.disabled = false;
+                }
+            } catch (err) {
+                showToast('Network error', 'error');
+                this.disabled = false;
+            }
+        });
     });
 
     document.querySelectorAll('.delete-external').forEach(btn => {
@@ -647,16 +1007,17 @@ $all = get_all_folders();
 $visible = array_diff($all, $hidden);
 sort($visible);
 
+$overrides = load_folder_overrides();
 $cards = [];
 foreach ($visible as $folder) {
-    $info = $cache[$folder] ?? ['description' => 'No description available.', 'icon' => 'folder', 'category' => 'other'];
+    $fields = folder_app_fields($folder, $cache ?? [], $overrides);
     $cards[] = [
-        'title' => $folder,
-        'url' => '/' . rawurlencode($folder),
-        'description' => (string) ($info['description'] ?? 'No description available.'),
-        'icon' => (string) ($info['icon'] ?? 'folder'),
-        'category' => (string) ($info['category'] ?? 'other'),
-        'external' => false,
+        'title' => $fields['title'],
+        'url' => $fields['url'],
+        'description' => $fields['description'],
+        'icon' => $fields['icon'],
+        'category' => $fields['category'],
+        'external' => $fields['external'],
     ];
 }
 foreach (load_external_apps() as $ext) {
@@ -1042,16 +1403,105 @@ function sanitize_category(string $category): string {
     return $category !== '' ? substr($category, 0, 32) : 'other';
 }
 
-function add_external_app(array $input): array {
-    $title = substr(trim((string) ($input['title'] ?? '')), 0, 80);
-    $url = normalize_external_url((string) ($input['url'] ?? ''));
-    $description = substr(trim((string) ($input['description'] ?? '')), 0, 200);
-    $icon = sanitize_icon((string) ($input['icon'] ?? 'link'));
-    $category = sanitize_category((string) ($input['category'] ?? 'other'));
+function load_folder_overrides(): array {
+    if (!file_exists(OVERRIDE_FILE)) {
+        return [];
+    }
+    $data = json_decode((string) file_get_contents(OVERRIDE_FILE), true);
+    return is_array($data) ? $data : [];
+}
 
+function save_folder_overrides(array $overrides): bool {
+    $json = json_encode($overrides, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
+    return file_put_contents(OVERRIDE_FILE, $json, LOCK_EX) !== false;
+}
+
+function default_folder_url(string $folder): string {
+    return '/' . rawurlencode($folder);
+}
+
+function normalize_folder_url(string $folder, string $url): ?string {
+    $url = trim($url);
+    if ($url === '') {
+        return default_folder_url($folder);
+    }
+    if (isset($url[0]) && $url[0] === '/') {
+        if (preg_match('#^/[A-Za-z0-9._~!$&\'()*+,;=:@%/-]*$#', $url)) {
+            return $url;
+        }
+        return null;
+    }
+    return normalize_external_url($url);
+}
+
+function folder_app_fields(string $folder, array $cache, array $overrides): array {
+    $info = $cache[$folder] ?? [];
+    $over = $overrides[$folder] ?? [];
+    $title = trim((string) ($over['title'] ?? $folder));
+    $description = trim((string) ($over['description'] ?? ($info['description'] ?? 'No description available.')));
+    $icon = sanitize_icon((string) ($over['icon'] ?? ($info['icon'] ?? 'folder')));
+    $category = sanitize_category((string) ($over['category'] ?? ($info['category'] ?? 'other')));
+    $url = normalize_folder_url($folder, (string) ($over['url'] ?? default_folder_url($folder))) ?? default_folder_url($folder);
+    return [
+        'title' => $title !== '' ? substr($title, 0, 80) : $folder,
+        'description' => $description !== '' ? substr($description, 0, 200) : 'No description available.',
+        'icon' => $icon !== '' ? $icon : 'folder',
+        'category' => $category,
+        'url' => $url,
+        'external' => (bool) preg_match('#^https?://#i', $url),
+    ];
+}
+
+function save_folder_override(array $input): array {
+    $folder = basename((string) ($input['folder'] ?? ''));
+    if ($folder === '' || !in_array($folder, get_all_folders(), true)) {
+        return ['success' => false, 'message' => 'Unknown folder'];
+    }
+    $title = substr(trim((string) ($input['title'] ?? '')), 0, 80);
+    $description = substr(trim((string) ($input['description'] ?? '')), 0, 200);
+    $icon = sanitize_icon((string) ($input['icon'] ?? 'folder'));
+    $category = sanitize_category((string) ($input['category'] ?? 'other'));
+    $url = normalize_folder_url($folder, (string) ($input['url'] ?? ''));
     if ($title === '') {
         return ['success' => false, 'message' => 'Title is required'];
     }
+    if ($url === null) {
+        return ['success' => false, 'message' => 'Enter a site path like /bee or a valid http(s) URL'];
+    }
+
+    $overrides = load_folder_overrides();
+    $overrides[$folder] = [
+        'title' => $title,
+        'description' => $description,
+        'icon' => $icon,
+        'category' => $category,
+        'url' => $url,
+    ];
+    if (!save_folder_overrides($overrides)) {
+        return ['success' => false, 'message' => 'Could not save folder fields'];
+    }
+    return [
+        'success' => true,
+        'message' => $title . ' saved',
+        'fields' => $overrides[$folder],
+    ];
+}
+
+function reset_folder_override(string $folder): array {
+    $folder = basename($folder);
+    if ($folder === '' || !in_array($folder, get_all_folders(), true)) {
+        return ['success' => false, 'message' => 'Unknown folder'];
+    }
+    $overrides = load_folder_overrides();
+    unset($overrides[$folder]);
+    if (!save_folder_overrides($overrides)) {
+        return ['success' => false, 'message' => 'Could not reset folder fields'];
+    }
+    return ['success' => true, 'message' => $folder . ' restored to AI values'];
+}
+
+function add_external_app(array $input): array {
+    $url = normalize_external_url((string) ($input['url'] ?? ''));
     if ($url === null) {
         return ['success' => false, 'message' => 'Enter a valid http or https URL'];
     }
@@ -1061,6 +1511,25 @@ function add_external_app(array $input): array {
         if (strcasecmp($app['url'], $url) === 0) {
             return ['success' => false, 'message' => 'That URL is already listed'];
         }
+    }
+
+    $info = gather_external_site_info($url);
+    $title = substr(trim((string) ($input['title'] ?? '')), 0, 80);
+    $description = substr(trim((string) ($input['description'] ?? '')), 0, 200);
+    $iconRaw = trim((string) ($input['icon'] ?? ''));
+    $categoryRaw = trim((string) ($input['category'] ?? ''));
+
+    if ($title === '') {
+        $title = $info['title'];
+    }
+    if ($description === '') {
+        $description = $info['description'];
+    }
+    $icon = $iconRaw !== '' ? sanitize_icon($iconRaw) : $info['icon'];
+    $category = $categoryRaw !== '' ? sanitize_category($categoryRaw) : $info['category'];
+
+    if ($title === '') {
+        $title = (string) (parse_url($url, PHP_URL_HOST) ?: 'External app');
     }
 
     $apps[] = [
@@ -1076,6 +1545,340 @@ function add_external_app(array $input): array {
         return ['success' => false, 'message' => 'Could not save external URL'];
     }
     return ['success' => true, 'message' => $title . ' added'];
+}
+
+function refresh_external_app(string $id): array {
+    $id = preg_replace('/[^a-zA-Z0-9_-]/', '', $id);
+    if ($id === '') {
+        return ['success' => false, 'message' => 'Missing external app'];
+    }
+    $apps = load_external_apps();
+    $found = false;
+    foreach ($apps as $i => $app) {
+        if ($app['id'] !== $id) {
+            continue;
+        }
+        $info = gather_external_site_info($app['url']);
+        $apps[$i]['title'] = $info['title'];
+        $apps[$i]['description'] = $info['description'];
+        $apps[$i]['icon'] = $info['icon'];
+        $apps[$i]['category'] = $info['category'];
+        $found = true;
+        break;
+    }
+    if (!$found) {
+        return ['success' => false, 'message' => 'External app not found'];
+    }
+    if (!save_external_apps($apps)) {
+        return ['success' => false, 'message' => 'Could not refresh external URL'];
+    }
+    return ['success' => true, 'message' => 'External URL refreshed from the site'];
+}
+
+function gather_external_site_info(string $url): array {
+    $host = (string) (parse_url($url, PHP_URL_HOST) ?: 'External app');
+    $fallback = [
+        'title' => $host,
+        'description' => 'External website: ' . $host,
+        'icon' => 'link',
+        'category' => 'other',
+    ];
+
+    $page = fetch_external_page($url);
+    if (!$page['ok']) {
+        return $fallback;
+    }
+
+    $extracted = extract_page_summary($page['html'], $page['final_url']);
+    if ($extracted['title'] !== '') {
+        $fallback['title'] = substr($extracted['title'], 0, 80);
+    }
+    if ($extracted['description'] !== '') {
+        $fallback['description'] = substr($extracted['description'], 0, 200);
+    }
+
+    $ai = analyze_external_with_ai($page['final_url'], $extracted);
+    if ($ai['title'] !== '') {
+        $fallback['title'] = substr($ai['title'], 0, 80);
+    }
+    if ($ai['description'] !== '') {
+        $fallback['description'] = substr($ai['description'], 0, 200);
+    }
+    if ($ai['icon'] !== '') {
+        $fallback['icon'] = sanitize_icon($ai['icon']);
+    }
+    if ($ai['category'] !== '') {
+        $fallback['category'] = sanitize_category($ai['category']);
+    }
+    return $fallback;
+}
+
+function fetch_external_page(string $url): array {
+    $current = $url;
+    for ($hop = 0; $hop < 4; $hop++) {
+        $safe = assert_public_http_url($current);
+        if ($safe === null) {
+            return ['ok' => false, 'final_url' => $current, 'html' => '', 'error' => 'URL is not a public http(s) address'];
+        }
+
+        $ch = curl_init($safe['url']);
+        curl_setopt_array($ch, [
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_FOLLOWLOCATION => false,
+            CURLOPT_CONNECTTIMEOUT => 6,
+            CURLOPT_TIMEOUT => 12,
+            CURLOPT_USERAGENT => 'sandgroper-directory/1.0',
+            CURLOPT_HTTPHEADER => ['Accept: text/html,application/xhtml+xml;q=0.9,*/*;q=0.8'],
+            CURLOPT_PROTOCOLS => CURLPROTO_HTTP | CURLPROTO_HTTPS,
+            CURLOPT_REDIR_PROTOCOLS => CURLPROTO_HTTP | CURLPROTO_HTTPS,
+            CURLOPT_RESOLVE => [$safe['resolve']],
+            CURLOPT_SSL_VERIFYPEER => true,
+            CURLOPT_SSL_VERIFYHOST => 2,
+        ]);
+        curl_setopt($ch, CURLOPT_HEADER, true);
+        $raw = curl_exec($ch);
+        $status = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        $headerSize = (int) curl_getinfo($ch, CURLINFO_HEADER_SIZE);
+        $redirect = (string) curl_getinfo($ch, CURLINFO_REDIRECT_URL);
+        curl_close($ch);
+
+        if ($raw === false) {
+            return ['ok' => false, 'final_url' => $safe['url'], 'html' => '', 'error' => 'Could not fetch URL'];
+        }
+        $headerBlob = substr((string) $raw, 0, $headerSize);
+        $body = substr((string) $raw, $headerSize);
+        if ($redirect === '' && preg_match('/^Location:\s*(.+)$/im', $headerBlob, $m)) {
+            $redirect = trim($m[1]);
+        }
+        if (strlen($body) > 250000) {
+            $body = substr($body, 0, 250000);
+        }
+
+        if ($status >= 300 && $status < 400 && $redirect !== '') {
+            $next = absolutize_url($safe['url'], $redirect);
+            if ($next === null) {
+                return ['ok' => false, 'final_url' => $safe['url'], 'html' => '', 'error' => 'Invalid redirect'];
+            }
+            $current = $next;
+            continue;
+        }
+
+        if ($status < 200 || $status >= 400) {
+            return ['ok' => false, 'final_url' => $safe['url'], 'html' => '', 'error' => 'Site returned HTTP ' . $status];
+        }
+
+        return ['ok' => true, 'final_url' => $safe['url'], 'html' => (string) $body, 'error' => ''];
+    }
+
+    return ['ok' => false, 'final_url' => $current, 'html' => '', 'error' => 'Too many redirects'];
+}
+
+function assert_public_http_url(string $url): ?array {
+    $normalized = normalize_external_url($url);
+    if ($normalized === null) {
+        return null;
+    }
+    $parts = parse_url($normalized);
+    $host = strtolower((string) ($parts['host'] ?? ''));
+    $scheme = strtolower((string) ($parts['scheme'] ?? 'https'));
+    $port = (int) ($parts['port'] ?? ($scheme === 'http' ? 80 : 443));
+    if ($host === '' || $host === 'localhost' || str_ends_with($host, '.localhost') || str_ends_with($host, '.local')) {
+        return null;
+    }
+
+    $ips = [];
+    if (filter_var($host, FILTER_VALIDATE_IP)) {
+        $ips[] = $host;
+    } else {
+        $records = @dns_get_record($host, DNS_A + DNS_AAAA);
+        if (is_array($records)) {
+            foreach ($records as $record) {
+                if (!empty($record['ip'])) {
+                    $ips[] = $record['ip'];
+                }
+                if (!empty($record['ipv6'])) {
+                    $ips[] = $record['ipv6'];
+                }
+            }
+        }
+        if ($ips === []) {
+            $fallback = gethostbynamel($host);
+            if (is_array($fallback)) {
+                $ips = $fallback;
+            }
+        }
+    }
+
+    $public = [];
+    foreach (array_unique($ips) as $ip) {
+        if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE)) {
+            $public[] = $ip;
+        }
+    }
+    if ($public === []) {
+        return null;
+    }
+
+    return [
+        'url' => $normalized,
+        'resolve' => $host . ':' . $port . ':' . $public[0],
+    ];
+}
+
+function absolutize_url(string $base, string $location): ?string {
+    $location = trim($location);
+    if ($location === '') {
+        return null;
+    }
+    if (preg_match('#^https?://#i', $location)) {
+        return normalize_external_url($location);
+    }
+    $parts = parse_url($base);
+    if (!is_array($parts) || empty($parts['scheme']) || empty($parts['host'])) {
+        return null;
+    }
+    $origin = $parts['scheme'] . '://' . $parts['host'] . (isset($parts['port']) ? ':' . $parts['port'] : '');
+    if (str_starts_with($location, '/')) {
+        return normalize_external_url($origin . $location);
+    }
+    $path = (string) ($parts['path'] ?? '/');
+    $dir = preg_replace('#/[^/]*$#', '/', $path) ?: '/';
+    return normalize_external_url($origin . $dir . $location);
+}
+
+function extract_page_summary(string $html, string $url): array {
+    $title = '';
+    $description = '';
+    if (preg_match('#<title[^>]*>(.*?)</title>#is', $html, $m)) {
+        $title = trim(html_entity_decode(strip_tags($m[1]), ENT_QUOTES | ENT_HTML5, 'UTF-8'));
+    }
+    if (preg_match('#<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']#i', $html, $m)
+        || preg_match('#<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:title["\']#i', $html, $m)) {
+        $ogTitle = trim(html_entity_decode($m[1], ENT_QUOTES | ENT_HTML5, 'UTF-8'));
+        if ($ogTitle !== '') {
+            $title = $ogTitle;
+        }
+    }
+    if (preg_match('#<meta[^>]+name=["\']description["\'][^>]+content=["\']([^"\']+)["\']#i', $html, $m)
+        || preg_match('#<meta[^>]+content=["\']([^"\']+)["\'][^>]+name=["\']description["\']#i', $html, $m)
+        || preg_match('#<meta[^>]+property=["\']og:description["\'][^>]+content=["\']([^"\']+)["\']#i', $html, $m)
+        || preg_match('#<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:description["\']#i', $html, $m)) {
+        $description = trim(html_entity_decode($m[1], ENT_QUOTES | ENT_HTML5, 'UTF-8'));
+    }
+
+    $text = preg_replace('#<(script|style|noscript)[^>]*>.*?</\1>#is', ' ', $html);
+    $text = trim(preg_replace('/\s+/', ' ', html_entity_decode(strip_tags((string) $text), ENT_QUOTES | ENT_HTML5, 'UTF-8')));
+
+    return [
+        'url' => $url,
+        'title' => $title,
+        'description' => $description,
+        'text' => substr($text, 0, 2500),
+    ];
+}
+
+function analyze_external_with_ai(string $url, array $extracted): array {
+    $default = [
+        'title' => (string) ($extracted['title'] ?? ''),
+        'description' => (string) ($extracted['description'] ?? ''),
+        'icon' => 'link',
+        'category' => 'other',
+    ];
+    if (DEEPSEEK_API_KEY === '') {
+        return $default;
+    }
+
+    $prompt = "You are cataloguing a public website for an app directory. Using only the URL and page content below, return JSON with:\n"
+        . "- title: short site or app name, max 8 words\n"
+        . "- description: max 30 words on what the site does\n"
+        . "- icon: one Google Material Icon name, e.g. language, sports_esports, school, store, article\n"
+        . "- category: one word such as game, utility, education, finance, reference, social, media, other\n"
+        . "Respond only with valid JSON keys title, description, icon, category.\n\n"
+        . "URL: {$url}\n"
+        . "Page title: " . ($extracted['title'] ?? '') . "\n"
+        . "Meta description: " . ($extracted['description'] ?? '') . "\n"
+        . "Page text: " . ($extracted['text'] ?? '');
+
+    try {
+        $ch = curl_init('https://api.deepseek.com/chat/completions');
+        $payload = [
+            'model' => 'deepseek-flash',
+            'messages' => [
+                ['role' => 'system', 'content' => 'You describe websites and respond in JSON.'],
+                ['role' => 'user', 'content' => $prompt],
+            ],
+            'stream' => false,
+            'thinking' => ['type' => 'disabled'],
+            'max_tokens' => 220,
+            'response_format' => ['type' => 'json_object'],
+        ];
+        curl_setopt_array($ch, [
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_HTTPHEADER => [
+                'Content-Type: application/json',
+                'Authorization: Bearer ' . DEEPSEEK_API_KEY,
+            ],
+            CURLOPT_POST => true,
+            CURLOPT_POSTFIELDS => json_encode($payload),
+            CURLOPT_TIMEOUT => 20,
+        ]);
+        $response = curl_exec($ch);
+        $http = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        curl_close($ch);
+        if ($http === 200 && is_string($response)) {
+            $data = json_decode($response, true);
+            $content = $data['choices'][0]['message']['content'] ?? '';
+            $json = json_decode((string) $content, true);
+            if (is_array($json)) {
+                return [
+                    'title' => substr(trim((string) ($json['title'] ?? $default['title'])), 0, 80),
+                    'description' => substr(trim((string) ($json['description'] ?? $default['description'])), 0, 200),
+                    'icon' => sanitize_icon((string) ($json['icon'] ?? 'link')),
+                    'category' => sanitize_category((string) ($json['category'] ?? 'other')),
+                ];
+            }
+        }
+    } catch (Exception $e) {
+        // fall through
+    }
+
+    return $default;
+}
+
+function ai_rate_load(): array {
+    if (!file_exists(AI_RATE_FILE)) {
+        return [];
+    }
+    $data = json_decode((string) file_get_contents(AI_RATE_FILE), true);
+    return is_array($data) ? $data : [];
+}
+
+function ai_rate_save(array $data): void {
+    file_put_contents(AI_RATE_FILE, json_encode($data), LOCK_EX);
+}
+
+function ai_rate_limited(): bool {
+    $ip = (string) ($_SERVER['REMOTE_ADDR'] ?? 'unknown');
+    $now = time();
+    $data = ai_rate_load();
+    $row = $data[$ip] ?? ['count' => 0, 'start' => $now];
+    if (($now - (int) $row['start']) > AI_RATE_WINDOW) {
+        return false;
+    }
+    return (int) $row['count'] >= AI_RATE_MAX;
+}
+
+function ai_rate_hit(): void {
+    $ip = (string) ($_SERVER['REMOTE_ADDR'] ?? 'unknown');
+    $now = time();
+    $data = ai_rate_load();
+    $row = $data[$ip] ?? ['count' => 0, 'start' => $now];
+    if (($now - (int) $row['start']) > AI_RATE_WINDOW) {
+        $row = ['count' => 0, 'start' => $now];
+    }
+    $row['count'] = (int) $row['count'] + 1;
+    $data[$ip] = $row;
+    ai_rate_save($data);
 }
 
 function delete_external_app(string $id): array {
