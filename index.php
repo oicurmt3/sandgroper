@@ -14,26 +14,41 @@ define('DEEPSEEK_API_KEY', (string) ($portalConfig['deepseek_api_key'] ?? ''));
 define('ADMIN_PASSWORD_HASH', (string) ($portalConfig['admin_password_hash'] ?? ''));
 define('CACHE_FILE', __DIR__ . '/apps_cache.json');
 define('HIDDEN_FILE', __DIR__ . '/hidden_folders.json');
+define('EXTERNAL_FILE', __DIR__ . '/external_apps.json');
 define('ROOT_PATH', __DIR__);
 define('CACHE_TTL', 86400); // 24 hours
 // ==============================================================
 
 // --- Bootstrap ---
 session_start();
+if (empty($_SESSION['csrf'])) {
+    $_SESSION['csrf'] = bin2hex(random_bytes(32));
+}
 $action = $_GET['action'] ?? '';
 $admin = isset($_GET['admin']);
 $is_ajax = isset($_SERVER['HTTP_X_REQUESTED_WITH']) && strtolower($_SERVER['HTTP_X_REQUESTED_WITH']) === 'xmlhttprequest';
 
 // Load hidden list
 $hidden = file_exists(HIDDEN_FILE) ? json_decode(file_get_contents(HIDDEN_FILE), true) : [];
+if (!is_array($hidden)) {
+    $hidden = [];
+}
 
 // ---------- ADMIN HANDLER ----------
 if ($admin || $action === 'login') {
     // Login form / check
     if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['password'])) {
-        if (is_string($_POST['password']) && ADMIN_PASSWORD_HASH !== '' && password_verify($_POST['password'], ADMIN_PASSWORD_HASH)) {
+        if (!csrf_ok()) {
+            $login_error = 'Invalid session. Refresh and try again.';
+            if ($is_ajax) {
+                header('Content-Type: application/json');
+                echo json_encode(['success' => false, 'error' => $login_error]);
+                exit;
+            }
+        } elseif (is_string($_POST['password']) && ADMIN_PASSWORD_HASH !== '' && password_verify($_POST['password'], ADMIN_PASSWORD_HASH)) {
             session_regenerate_id(true);
             $_SESSION['admin_logged'] = true;
+            $_SESSION['csrf'] = bin2hex(random_bytes(32));
             if ($is_ajax) {
                 header('Content-Type: application/json');
                 echo json_encode(['success' => true, 'redirect' => '?admin=1']);
@@ -86,6 +101,7 @@ if ($admin || $action === 'login') {
             <h2><span class="material-icons">lock</span> Admin</h2>
             <?php if (isset($login_error)) echo '<p class="error">'.$login_error.'</p>'; ?>
             <form id="loginForm" method="POST">
+                <input type="hidden" name="csrf" id="csrf" value="<?= htmlspecialchars($_SESSION['csrf']) ?>">
                 <input type="password" id="password" name="password" placeholder="Enter password" required autofocus>
                 <button type="submit">Login</button>
             </form>
@@ -100,7 +116,7 @@ if ($admin || $action === 'login') {
                 const res = await fetch('?admin=1', {
                     method: 'POST',
                     headers: { 'X-Requested-With': 'XMLHttpRequest', 'Content-Type': 'application/x-www-form-urlencoded' },
-                    body: 'password=' + encodeURIComponent(pwd)
+                    body: 'password=' + encodeURIComponent(pwd) + '&csrf=' + encodeURIComponent(document.getElementById('csrf').value)
                 });
                 const data = await res.json();
                 if (data.success) {
@@ -152,7 +168,31 @@ if ($admin || $action === 'login') {
             exit;
         }
 
+        if ($action === 'add_external' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+            if (!csrf_ok()) {
+                echo json_encode(['success' => false, 'message' => 'Invalid session. Refresh and try again.']);
+                exit;
+            }
+            $result = add_external_app($_POST);
+            echo json_encode($result);
+            exit;
+        }
+
+        if ($action === 'delete_external' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+            if (!csrf_ok()) {
+                echo json_encode(['success' => false, 'message' => 'Invalid session. Refresh and try again.']);
+                exit;
+            }
+            $id = (string) ($_POST['id'] ?? '');
+            echo json_encode(delete_external_app($id));
+            exit;
+        }
+
         if ($action === 'rebuild') {
+            if ($_SERVER['REQUEST_METHOD'] === 'POST' && !csrf_ok()) {
+                echo json_encode(['success' => false, 'message' => 'Invalid session. Refresh and try again.']);
+                exit;
+            }
             $folders = null;
             if (isset($_POST['folders']) && is_array($_POST['folders'])) {
                 $folders = $_POST['folders'];
@@ -181,7 +221,31 @@ if ($admin || $action === 'login') {
     }
 
     // --- Non-AJAX admin actions (fallback) ---
+    if ($action === 'add_external' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+        if (!csrf_ok()) {
+            header('Location: ?admin=1&msg=' . urlencode('Invalid session. Refresh and try again.'));
+            exit;
+        }
+        $result = add_external_app($_POST);
+        header('Location: ?admin=1&msg=' . urlencode($result['message']));
+        exit;
+    }
+
+    if ($action === 'delete_external' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+        if (!csrf_ok()) {
+            header('Location: ?admin=1&msg=' . urlencode('Invalid session. Refresh and try again.'));
+            exit;
+        }
+        $result = delete_external_app((string) ($_POST['id'] ?? ''));
+        header('Location: ?admin=1&msg=' . urlencode($result['message']));
+        exit;
+    }
+
     if ($action === 'rebuild') {
+        if ($_SERVER['REQUEST_METHOD'] === 'POST' && !csrf_ok()) {
+            header('Location: ?admin=1&msg=' . urlencode('Invalid session. Refresh and try again.'));
+            exit;
+        }
         $folders = isset($_POST['folders']) && is_array($_POST['folders']) ? $_POST['folders'] : null;
         $result = build_cache($folders);
         $msg = $folders === null
@@ -213,6 +277,7 @@ if ($admin || $action === 'login') {
     $msg = $_GET['msg'] ?? '';
     $cache = load_cache();
     $all_folders = get_all_folders();
+    $external_apps = load_external_apps();
     ?>
     <!DOCTYPE html>
     <html>
@@ -251,6 +316,13 @@ if ($admin || $action === 'login') {
         .switch-rebuild input:checked + .slider { background:#d97706; }
         .status-label { font-size:13px; color:#94a3b8; min-width:52px; }
         .toolbar-hint{font-size:13px;color:#94a3b8;margin:4px 0 0}
+        .ext-form{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+        .ext-form label{display:flex;flex-direction:column;gap:4px;font-size:13px;color:#94a3b8}
+        .ext-form input,.ext-form textarea{width:100%;padding:10px 12px;border:1px solid #4a5568;border-radius:6px;background:#1e293b;color:#e2e8f0;font-size:16px}
+        .ext-form textarea{min-height:72px;resize:vertical}
+        .ext-form .full{grid-column:1/-1}
+        .ext-url{font-size:12px;color:#94a3b8;word-break:break-all}
+        @media (max-width:700px) { .ext-form{grid-template-columns:1fr} }
         #toast-container { position:fixed; bottom:20px; left:50%; transform:translateX(-50%); z-index:999; display:flex; flex-direction:column; align-items:center; gap:8px; width:90%; max-width:400px; pointer-events:none; }
         .toast { background:#2d3748; color:#e2e8f0; padding:12px 20px; border-radius:8px; font-size:14px; box-shadow:0 4px 12px rgba(0,0,0,0.2); opacity:0; transform:translateY(20px); animation: slideUp 0.3s forwards; pointer-events:auto; width:100%; text-align:center; }
         @keyframes slideUp { to { opacity:1; transform:translateY(0); } }
@@ -265,6 +337,7 @@ if ($admin || $action === 'login') {
             <h1><span class="material-icons">admin_panel_settings</span> Admin Dashboard
                 <span class="badge"><?= count($all_folders) ?> total</span>
                 <span class="badge badge-gray"><?= count($hidden) ?> hidden</span>
+                <span class="badge"><?= count($external_apps) ?> external</span>
             </h1>
             <div style="margin:12px 0;display:flex;flex-wrap:wrap;gap:8px;align-items:center">
                 <button id="rebuildSelectedBtn" class="btn btn-amber" onclick="rebuildCache(false)" disabled>
@@ -281,6 +354,49 @@ if ($admin || $action === 'login') {
             </div>
             <p class="toolbar-hint">Flip the amber <strong>Rebuild</strong> toggle on apps to refresh, or use Rebuild all.</p>
             <?php if ($msg) echo '<div class="msg">'.htmlspecialchars($msg).'</div>'; ?>
+        </div>
+
+        <div class="card">
+            <h2><span class="material-icons">link</span> External URLs</h2>
+            <p class="toolbar-hint" style="margin-bottom:12px">Add a site that is not a folder on sandgroper.net. http and https URLs only.</p>
+            <form id="externalForm" class="ext-form" method="POST" action="?admin=1&action=add_external">
+                <input type="hidden" name="csrf" value="<?= htmlspecialchars($_SESSION['csrf']) ?>">
+                <label>Title
+                    <input type="text" name="title" maxlength="80" required placeholder="WhenRUFree">
+                </label>
+                <label>URL
+                    <input type="text" name="url" inputmode="url" required placeholder="https://example.com">
+                </label>
+                <label class="full">Description
+                    <textarea name="description" maxlength="200" placeholder="Short description shown on the card"></textarea>
+                </label>
+                <label>Category
+                    <input type="text" name="category" maxlength="32" placeholder="utility">
+                </label>
+                <label>Material icon
+                    <input type="text" name="icon" maxlength="40" placeholder="link">
+                </label>
+                <div class="full">
+                    <button type="submit" class="btn">Add external URL</button>
+                </div>
+            </form>
+            <div class="grid" id="externalGrid" style="margin-top:16px">
+                <?php if (empty($external_apps)): ?>
+                    <p class="toolbar-hint">No external URLs yet.</p>
+                <?php else: ?>
+                    <?php foreach ($external_apps as $ext): ?>
+                    <div class="folder-item" data-id="<?= htmlspecialchars($ext['id']) ?>">
+                        <span class="folder-name">
+                            <?= htmlspecialchars($ext['title']) ?>
+                            <div class="ext-url"><?= htmlspecialchars($ext['url']) ?></div>
+                        </span>
+                        <div class="actions">
+                            <button type="button" class="btn btn-danger delete-external" data-id="<?= htmlspecialchars($ext['id']) ?>">Delete</button>
+                        </div>
+                    </div>
+                    <?php endforeach; ?>
+                <?php endif; ?>
+            </div>
         </div>
 
         <div class="card">
@@ -319,6 +435,7 @@ if ($admin || $action === 'login') {
     </div>
     <div id="toast-container"></div>
     <script>
+    const CSRF = <?= json_encode($_SESSION['csrf']) ?>;
     function showToast(message, type = 'success') {
         const container = document.getElementById('toast-container');
         const toast = document.createElement('div');
@@ -422,6 +539,7 @@ if ($admin || $action === 'login') {
 
         try {
             const body = new URLSearchParams();
+            body.append('csrf', CSRF);
             if (!rebuildAll) {
                 folders.forEach(f => body.append('folders[]', f));
             }
@@ -431,7 +549,7 @@ if ($admin || $action === 'login') {
                     'X-Requested-With': 'XMLHttpRequest',
                     'Content-Type': 'application/x-www-form-urlencoded'
                 },
-                body: rebuildAll ? '' : body.toString()
+                body: body.toString()
             });
             const data = await res.json();
             if (data.success) {
@@ -452,6 +570,66 @@ if ($admin || $action === 'login') {
     }
 
     updateRebuildSelectionUI();
+
+    document.getElementById('externalForm').addEventListener('submit', async function(e) {
+        e.preventDefault();
+        const form = this;
+        const btn = form.querySelector('button[type="submit"]');
+        btn.disabled = true;
+        try {
+            const body = new URLSearchParams(new FormData(form));
+            const res = await fetch('?admin=1&action=add_external', {
+                method: 'POST',
+                headers: {
+                    'X-Requested-With': 'XMLHttpRequest',
+                    'Content-Type': 'application/x-www-form-urlencoded'
+                },
+                body: body.toString()
+            });
+            const data = await res.json();
+            if (data.success) {
+                showToast(data.message || 'External URL added');
+                setTimeout(() => window.location.reload(), 700);
+            } else {
+                showToast(data.message || 'Could not add URL', 'error');
+            }
+        } catch (err) {
+            showToast('Network error', 'error');
+        } finally {
+            btn.disabled = false;
+        }
+    });
+
+    document.querySelectorAll('.delete-external').forEach(btn => {
+        btn.addEventListener('click', async function() {
+            const id = this.dataset.id;
+            if (!confirm('Delete this external URL?')) return;
+            this.disabled = true;
+            try {
+                const body = new URLSearchParams({ csrf: CSRF, id: id });
+                const res = await fetch('?admin=1&action=delete_external', {
+                    method: 'POST',
+                    headers: {
+                        'X-Requested-With': 'XMLHttpRequest',
+                        'Content-Type': 'application/x-www-form-urlencoded'
+                    },
+                    body: body.toString()
+                });
+                const data = await res.json();
+                if (data.success) {
+                    const item = this.closest('.folder-item');
+                    if (item) item.remove();
+                    showToast(data.message || 'Deleted');
+                } else {
+                    showToast(data.message || 'Delete failed', 'error');
+                    this.disabled = false;
+                }
+            } catch (err) {
+                showToast('Network error', 'error');
+                this.disabled = false;
+            }
+        });
+    });
     </script>
     </body></html>
     <?php
@@ -469,11 +647,37 @@ $all = get_all_folders();
 $visible = array_diff($all, $hidden);
 sort($visible);
 
+$cards = [];
+foreach ($visible as $folder) {
+    $info = $cache[$folder] ?? ['description' => 'No description available.', 'icon' => 'folder', 'category' => 'other'];
+    $cards[] = [
+        'title' => $folder,
+        'url' => '/' . rawurlencode($folder),
+        'description' => (string) ($info['description'] ?? 'No description available.'),
+        'icon' => (string) ($info['icon'] ?? 'folder'),
+        'category' => (string) ($info['category'] ?? 'other'),
+        'external' => false,
+    ];
+}
+foreach (load_external_apps() as $ext) {
+    $cards[] = [
+        'title' => (string) ($ext['title'] ?? 'External app'),
+        'url' => (string) ($ext['url'] ?? ''),
+        'description' => (string) (($ext['description'] ?? '') !== '' ? $ext['description'] : ($ext['url'] ?? '')),
+        'icon' => (string) (($ext['icon'] ?? '') !== '' ? $ext['icon'] : 'link'),
+        'category' => (string) (($ext['category'] ?? '') !== '' ? $ext['category'] : 'other'),
+        'external' => true,
+    ];
+}
+usort($cards, static function ($a, $b) {
+    return strcasecmp($a['title'], $b['title']);
+});
+
 // Extract all categories from visible apps
 $all_categories = [];
-foreach ($visible as $folder) {
-    if (isset($cache[$folder]['category'])) {
-        $all_categories[] = $cache[$folder]['category'];
+foreach ($cards as $card) {
+    if ($card['category'] !== '') {
+        $all_categories[] = $card['category'];
     }
 }
 $all_categories = array_unique($all_categories);
@@ -483,7 +687,7 @@ sort($all_categories);
 ?><!DOCTYPE html>
 <html lang="en">
 <head>
-    
+    <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>WebApps – sandgroper.net</title>
     <link href="https://fonts.googleapis.com/icon?family=Material+Icons" rel="stylesheet">
@@ -575,12 +779,20 @@ sort($all_categories);
             transition: transform 0.15s, box-shadow 0.2s, border-color 0.2s;
             display: flex;
             flex-direction: column;
+            color: inherit;
+            text-decoration: none;
+            cursor: pointer;
+            min-height: 44px;
         }
-        .app-card:hover {
+        .app-card:hover,
+        .app-card:focus-visible {
             transform: translateY(-4px);
             box-shadow: 0 12px 28px rgba(0,0,0,0.3);
             border-color: #3b82f6;
+            outline: none;
         }
+        .app-card:hover .app-name,
+        .app-card:focus-visible .app-name { color: #3b82f6; }
         .app-header {
             display: flex;
             align-items: center;
@@ -596,12 +808,8 @@ sort($all_categories);
             font-weight: 600;
             font-size: 1.1rem;
             word-break: break-word;
-        }
-        .app-name a {
             color: #e2e8f0;
-            text-decoration: none;
         }
-        .app-name a:hover { color: #3b82f6; }
         .app-desc {
             font-size: 0.9rem;
             color: #94a3b8;
@@ -656,7 +864,7 @@ sort($all_categories);
         <h1><span class="material-icons">apps</span> WebApps Directory</h1>
         <a href="?admin=1" class="admin-link"><span class="material-icons" style="font-size:1rem;vertical-align:middle">settings</span> Admin</a>
     </header>
-    <div class="stats"><span id="visibleCount"><?= count($visible) ?></span> apps found</div>
+    <div class="stats"><span id="visibleCount"><?= count($cards) ?></span> apps found</div>
 
     <!-- Filter bar -->
     <div class="filter-bar" id="filterBar">
@@ -667,25 +875,24 @@ sort($all_categories);
     </div>
 
     <div class="grid" id="appGrid">
-        <?php if (empty($visible)): ?>
+        <?php if (empty($cards)): ?>
             <div class="empty"><span class="material-icons">folder_open</span>No visible apps found.</div>
         <?php else: ?>
-            <?php foreach ($visible as $folder): 
-                $info = $cache[$folder] ?? ['description' => 'No description available.', 'icon' => 'folder', 'category' => 'other'];
-                $url = '/' . rawurlencode($folder);
-                $category = $info['category'] ?? 'other';
+            <?php foreach ($cards as $card):
+                $category = $card['category'];
+                $rel = $card['external'] ? 'noopener noreferrer' : 'noopener';
             ?>
-            <div class="app-card" data-category="<?= htmlspecialchars($category) ?>">
+            <a class="app-card" href="<?= htmlspecialchars($card['url']) ?>" target="_blank" rel="<?= $rel ?>" data-category="<?= htmlspecialchars($category) ?>">
                 <div class="app-header">
-                    <span class="app-icon material-icons"><?= htmlspecialchars($info['icon']) ?></span>
-                    <span class="app-name"><a href="<?= $url ?>" target="_blank"><?= htmlspecialchars($folder) ?></a></span>
+                    <span class="app-icon material-icons"><?= htmlspecialchars($card['icon']) ?></span>
+                    <span class="app-name"><?= htmlspecialchars($card['title']) ?></span>
                 </div>
-                <div class="app-desc"><?= htmlspecialchars($info['description']) ?></div>
+                <div class="app-desc"><?= htmlspecialchars($card['description']) ?></div>
                 <div class="app-footer">
                     <span class="app-category"><?= htmlspecialchars($category) ?></span>
-                    <a href="<?= $url ?>" target="_blank" class="app-link"><span class="material-icons" style="font-size:1rem">open_in_new</span></a>
+                    <span class="app-link"><span class="material-icons" style="font-size:1rem">open_in_new</span></span>
                 </div>
-            </div>
+            </a>
             <?php endforeach; ?>
         <?php endif; ?>
     </div>
@@ -762,11 +969,144 @@ document.addEventListener('DOMContentLoaded', function() {
 //                        FUNCTIONS
 // ==============================================================
 
+function csrf_ok(): bool {
+    $token = $_POST['csrf'] ?? '';
+    return is_string($token) && isset($_SESSION['csrf']) && hash_equals((string) $_SESSION['csrf'], $token);
+}
+
+function load_external_apps(): array {
+    if (!file_exists(EXTERNAL_FILE)) {
+        return [];
+    }
+    $data = json_decode((string) file_get_contents(EXTERNAL_FILE), true);
+    if (!is_array($data)) {
+        return [];
+    }
+    $apps = [];
+    foreach ($data as $row) {
+        if (!is_array($row) || empty($row['id']) || empty($row['url']) || empty($row['title'])) {
+            continue;
+        }
+        $url = normalize_external_url((string) $row['url']);
+        if ($url === null) {
+            continue;
+        }
+        $apps[] = [
+            'id' => preg_replace('/[^a-zA-Z0-9_-]/', '', (string) $row['id']),
+            'title' => substr(trim((string) $row['title']), 0, 80),
+            'url' => $url,
+            'description' => substr(trim((string) ($row['description'] ?? '')), 0, 200),
+            'icon' => sanitize_icon((string) ($row['icon'] ?? 'link')),
+            'category' => sanitize_category((string) ($row['category'] ?? 'other')),
+        ];
+    }
+    return $apps;
+}
+
+function save_external_apps(array $apps): bool {
+    $json = json_encode(array_values($apps), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
+    return file_put_contents(EXTERNAL_FILE, $json, LOCK_EX) !== false;
+}
+
+function normalize_external_url(string $url): ?string {
+    $url = trim($url);
+    if ($url === '') {
+        return null;
+    }
+    if (!preg_match('#^https?://#i', $url)) {
+        $url = 'https://' . $url;
+    }
+    if (!filter_var($url, FILTER_VALIDATE_URL)) {
+        return null;
+    }
+    $parts = parse_url($url);
+    $scheme = strtolower((string) ($parts['scheme'] ?? ''));
+    $host = strtolower((string) ($parts['host'] ?? ''));
+    if (($scheme !== 'http' && $scheme !== 'https') || $host === '') {
+        return null;
+    }
+    if ($host !== 'localhost' && !filter_var($host, FILTER_VALIDATE_IP) && strpos($host, '.') === false) {
+        return null;
+    }
+    return $url;
+}
+
+function sanitize_icon(string $icon): string {
+    $icon = preg_replace('/[^a-zA-Z0-9_]/', '', $icon);
+    return $icon !== '' ? substr($icon, 0, 40) : 'link';
+}
+
+function sanitize_category(string $category): string {
+    $category = strtolower(trim($category));
+    $category = preg_replace('/[^a-zA-Z0-9_-]/', '', $category);
+    return $category !== '' ? substr($category, 0, 32) : 'other';
+}
+
+function add_external_app(array $input): array {
+    $title = substr(trim((string) ($input['title'] ?? '')), 0, 80);
+    $url = normalize_external_url((string) ($input['url'] ?? ''));
+    $description = substr(trim((string) ($input['description'] ?? '')), 0, 200);
+    $icon = sanitize_icon((string) ($input['icon'] ?? 'link'));
+    $category = sanitize_category((string) ($input['category'] ?? 'other'));
+
+    if ($title === '') {
+        return ['success' => false, 'message' => 'Title is required'];
+    }
+    if ($url === null) {
+        return ['success' => false, 'message' => 'Enter a valid http or https URL'];
+    }
+
+    $apps = load_external_apps();
+    foreach ($apps as $app) {
+        if (strcasecmp($app['url'], $url) === 0) {
+            return ['success' => false, 'message' => 'That URL is already listed'];
+        }
+    }
+
+    $apps[] = [
+        'id' => 'ext_' . bin2hex(random_bytes(8)),
+        'title' => $title,
+        'url' => $url,
+        'description' => $description,
+        'icon' => $icon,
+        'category' => $category,
+    ];
+
+    if (!save_external_apps($apps)) {
+        return ['success' => false, 'message' => 'Could not save external URL'];
+    }
+    return ['success' => true, 'message' => $title . ' added'];
+}
+
+function delete_external_app(string $id): array {
+    $id = preg_replace('/[^a-zA-Z0-9_-]/', '', $id);
+    if ($id === '') {
+        return ['success' => false, 'message' => 'Missing external app'];
+    }
+    $apps = load_external_apps();
+    $kept = [];
+    $found = false;
+    foreach ($apps as $app) {
+        if ($app['id'] === $id) {
+            $found = true;
+            continue;
+        }
+        $kept[] = $app;
+    }
+    if (!$found) {
+        return ['success' => false, 'message' => 'External app not found'];
+    }
+    if (!save_external_apps($kept)) {
+        return ['success' => false, 'message' => 'Could not delete external URL'];
+    }
+    return ['success' => true, 'message' => 'External URL deleted'];
+}
+
 function get_all_folders(): array {
     $items = scandir(ROOT_PATH);
     $folders = [];
     foreach ($items as $item) {
-        if ($item === '.' || $item === '..') continue;
+        if ($item === '.' || $item === '..' || $item[0] === '.') continue;
         $path = ROOT_PATH . '/' . $item;
         if (is_dir($path) && !is_link($path)) {
             $folders[] = $item;

@@ -9,5 +9,6 @@ error_log
 login_attempts.json
 apps_cache.json
 hidden_folders.json
+external_apps.json
 .DS_Store
 Thumbs.db
