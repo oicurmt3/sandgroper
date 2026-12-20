@@ -214,6 +214,15 @@ if ($admin || $action === 'login') {
             exit;
         }
 
+        if ($action === 'save_external' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+            if (!csrf_ok()) {
+                echo json_encode(['success' => false, 'message' => 'Invalid session. Refresh and try again.']);
+                exit;
+            }
+            echo json_encode(save_external_app($_POST));
+            exit;
+        }
+
         if ($action === 'save_folder' && $_SERVER['REQUEST_METHOD'] === 'POST') {
             if (!csrf_ok()) {
                 echo json_encode(['success' => false, 'message' => 'Invalid session. Refresh and try again.']);
@@ -301,6 +310,16 @@ if ($admin || $action === 'login') {
             exit;
         }
         $result = delete_external_app((string) ($_POST['id'] ?? ''));
+        header('Location: ?admin=1&msg=' . urlencode($result['message']));
+        exit;
+    }
+
+    if ($action === 'save_external' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+        if (!csrf_ok()) {
+            header('Location: ?admin=1&msg=' . urlencode('Invalid session. Refresh and try again.'));
+            exit;
+        }
+        $result = save_external_app($_POST);
         header('Location: ?admin=1&msg=' . urlencode($result['message']));
         exit;
     }
@@ -525,9 +544,32 @@ if ($admin || $action === 'login') {
                             <?php endif; ?>
                         </span>
                         <div class="actions">
+                            <button type="button" class="btn btn-outline edit-external">Edit</button>
                             <button type="button" class="btn refresh-external" data-id="<?= htmlspecialchars($ext['id']) ?>">Refresh AI</button>
                             <button type="button" class="btn btn-danger delete-external" data-id="<?= htmlspecialchars($ext['id']) ?>">Delete</button>
                         </div>
+                        <form class="folder-edit external-edit ext-form" method="POST" action="?admin=1&action=save_external">
+                            <input type="hidden" name="csrf" value="<?= htmlspecialchars($_SESSION['csrf']) ?>">
+                            <input type="hidden" name="id" value="<?= htmlspecialchars($ext['id']) ?>">
+                            <label>Title
+                                <input type="text" name="title" maxlength="80" value="<?= htmlspecialchars($ext['title']) ?>" required>
+                            </label>
+                            <label>Category
+                                <input type="text" name="category" maxlength="32" value="<?= htmlspecialchars($ext['category'] ?? 'other') ?>">
+                            </label>
+                            <label class="full">Description
+                                <textarea name="description" maxlength="200"><?= htmlspecialchars($ext['description'] ?? '') ?></textarea>
+                            </label>
+                            <label>Material icon
+                                <input type="text" name="icon" maxlength="40" value="<?= htmlspecialchars($ext['icon'] ?? 'link') ?>">
+                            </label>
+                            <label>URL
+                                <input type="text" name="url" inputmode="url" value="<?= htmlspecialchars($ext['url']) ?>" required>
+                            </label>
+                            <div class="full">
+                                <button type="submit" class="btn">Save fields</button>
+                            </div>
+                        </form>
                     </div>
                     <?php endforeach; ?>
                 <?php endif; ?>
@@ -871,20 +913,76 @@ if ($admin || $action === 'login') {
         });
     });
 
-    document.querySelectorAll('.edit-folder').forEach(btn => {
+    document.querySelectorAll('.edit-folder, .edit-external').forEach(btn => {
         btn.addEventListener('click', function() {
             const item = this.closest('.folder-item');
             const open = item.classList.contains('editing');
             document.querySelectorAll('.folder-item.editing').forEach(el => el.classList.remove('editing'));
             if (!open) item.classList.add('editing');
             this.textContent = item.classList.contains('editing') ? 'Close' : 'Edit';
-            document.querySelectorAll('.edit-folder').forEach(other => {
+            document.querySelectorAll('.edit-folder, .edit-external').forEach(other => {
                 if (other !== this) other.textContent = 'Edit';
             });
         });
     });
 
-    document.querySelectorAll('.folder-edit').forEach(form => {
+    document.querySelectorAll('.external-edit').forEach(form => {
+        form.addEventListener('submit', async function(e) {
+            e.preventDefault();
+            const btn = this.querySelector('button[type="submit"]');
+            btn.disabled = true;
+            try {
+                const res = await fetch('?admin=1&action=save_external', {
+                    method: 'POST',
+                    headers: {
+                        'X-Requested-With': 'XMLHttpRequest',
+                        'Content-Type': 'application/x-www-form-urlencoded'
+                    },
+                    body: new URLSearchParams(new FormData(this)).toString()
+                });
+                const data = await res.json();
+                if (data.success) {
+                    showToast(data.message || 'External fields saved');
+                    const item = this.closest('.folder-item');
+                    if (data.fields) {
+                        item.dataset.title = data.fields.title;
+                        item.dataset.folder = data.fields.url;
+                        item.dataset.category = data.fields.category;
+                        item.dataset.search = [data.fields.title, data.fields.url, data.fields.description, data.fields.category].join(' ').toLowerCase();
+                        const name = item.querySelector('.folder-name');
+                        if (name) {
+                            name.childNodes[0].textContent = data.fields.title + ' ';
+                            const cat = name.querySelector('.badge-gray');
+                            if (cat) cat.textContent = data.fields.category;
+                            const urls = name.querySelectorAll('.ext-url');
+                            if (urls[0]) urls[0].textContent = data.fields.url;
+                            if (data.fields.description) {
+                                if (urls[1]) {
+                                    urls[1].textContent = data.fields.description;
+                                } else {
+                                    const desc = document.createElement('div');
+                                    desc.className = 'ext-url';
+                                    desc.textContent = data.fields.description;
+                                    name.appendChild(desc);
+                                }
+                            } else if (urls[1]) {
+                                urls[1].remove();
+                            }
+                        }
+                        applyAdminFilters();
+                    }
+                } else {
+                    showToast(data.message || 'Could not save external fields', 'error');
+                }
+            } catch (err) {
+                showToast('Network error', 'error');
+            } finally {
+                btn.disabled = false;
+            }
+        });
+    });
+
+    document.querySelectorAll('.folder-edit:not(.external-edit)').forEach(form => {
         form.addEventListener('submit', async function(e) {
             e.preventDefault();
             const btn = this.querySelector('button[type="submit"]');
@@ -933,7 +1031,7 @@ if ($admin || $action === 'login') {
 
     document.querySelectorAll('.reset-folder').forEach(btn => {
         btn.addEventListener('click', async function() {
-            const form = this.closest('.folder-edit');
+            const form = this.closest('.folder-edit:not(.external-edit)');
             const folder = form.querySelector('input[name="folder"]').value;
             this.disabled = true;
             try {
@@ -1879,6 +1977,61 @@ function ai_rate_hit(): void {
     $row['count'] = (int) $row['count'] + 1;
     $data[$ip] = $row;
     ai_rate_save($data);
+}
+
+function save_external_app(array $input): array {
+    $id = preg_replace('/[^a-zA-Z0-9_-]/', '', (string) ($input['id'] ?? ''));
+    if ($id === '') {
+        return ['success' => false, 'message' => 'Missing external app'];
+    }
+    $title = substr(trim((string) ($input['title'] ?? '')), 0, 80);
+    $url = normalize_external_url((string) ($input['url'] ?? ''));
+    $description = substr(trim((string) ($input['description'] ?? '')), 0, 200);
+    $icon = sanitize_icon((string) ($input['icon'] ?? 'link'));
+    $category = sanitize_category((string) ($input['category'] ?? 'other'));
+    if ($title === '') {
+        return ['success' => false, 'message' => 'Title is required'];
+    }
+    if ($url === null) {
+        return ['success' => false, 'message' => 'Enter a valid http or https URL'];
+    }
+
+    $apps = load_external_apps();
+    $found = false;
+    foreach ($apps as $i => $app) {
+        if ($app['id'] !== $id && strcasecmp($app['url'], $url) === 0) {
+            return ['success' => false, 'message' => 'That URL is already listed'];
+        }
+        if ($app['id'] === $id) {
+            $apps[$i] = [
+                'id' => $id,
+                'title' => $title,
+                'url' => $url,
+                'description' => $description,
+                'icon' => $icon,
+                'category' => $category,
+            ];
+            $found = true;
+        }
+    }
+    if (!$found) {
+        return ['success' => false, 'message' => 'External app not found'];
+    }
+    if (!save_external_apps($apps)) {
+        return ['success' => false, 'message' => 'Could not save external fields'];
+    }
+    return [
+        'success' => true,
+        'message' => $title . ' saved',
+        'fields' => [
+            'id' => $id,
+            'title' => $title,
+            'url' => $url,
+            'description' => $description,
+            'icon' => $icon,
+            'category' => $category,
+        ],
+    ];
 }
 
 function delete_external_app(string $id): array {
