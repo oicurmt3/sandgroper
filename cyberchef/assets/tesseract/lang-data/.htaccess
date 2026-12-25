@@ -1,0 +1,3 @@
+<FilesMatch "\.gz$">
+Require all granted
+</FilesMatch>
