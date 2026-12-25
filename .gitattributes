@@ -1,0 +1,3 @@
+# Preserve the upstream CyberChef production bundle byte-for-byte.
+# No line-ending or text normalization for anything in this folder.
+cyberchef/** -text

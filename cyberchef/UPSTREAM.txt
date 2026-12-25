@@ -1,0 +1,11 @@
+CyberChef v11.7.0
+Source: https://github.com/gchq/CyberChef/releases/tag/v11.7.0
+Release asset: CyberChef_2380912b8dc8bff57db7bee5826f03ce1ea9cbba.zip
+Asset SHA-256: 
+8860c4eea8b35e6a1d2ab1ad34a207494787fdce4141f7b60b8b3837fb3a7acd
+Published: 2026-12-07
+Installed: 2026-12-25
+
+index.html is the release bundle's official standalone entry page, renamed for directory hosting.
+Pre-compressed .br/.gz HTTP sidecars were omitted; the tesseract .gz language data is kept because it is used at runtime.
+Upstream LICENSE added.
